@@ -1020,17 +1020,22 @@ def _clean_youtube_project_title(raw_title: str) -> str:
     if not cleaned:
         return ""
 
+    cleaned = cleaned.replace("\uff5c", "|")
     if "|" in cleaned:
-        segments = cleaned.split("|")
+        segments = [seg.strip() for seg in cleaned.split("|") if seg.strip()]
+        noise_only = re.compile(
+            r"^(?:קליפ(?:\s+רשמי)?|רשמי|מילים(?:\s+לשיר)?|אודיו|קריוקי|official\s*(?:video|audio)|lyrics?|clip|audio)$",
+            re.IGNORECASE,
+        )
         for segment in segments:
-            if re.search(r"[\u0590-\u05FF]", segment):
-                cleaned = segment.strip()
+            if re.search(r"[\u0590-\u05FF]", segment) and not noise_only.match(segment):
+                cleaned = segment
                 break
 
     cleaned = cleaned.replace("\u2013", "-").replace("\u2014", "-").replace("\u2010", "-")
     suffix_patterns = [
-        r"\s*[\(\[]\s*(?:official\s+video|official\s+audio|lyrics?|audio|clip|קליפ)\s*[\)\]]\s*$",
-        r"\s*-\s*(?:official\s+video|official\s+audio|lyrics?|audio|clip|קליפ)\s*$",
+        r"\s*[\(\[]\s*(?:official\s+video|official\s+audio|lyrics?|audio|clip|קליפ(?:\s+רשמי)?|אודיו|קריוקי)\s*[\)\]]\s*$",
+        r"\s*-\s*(?:official\s+video|official\s+audio|lyrics?|audio|clip|קליפ(?:\s+רשמי)?|אודיו|קריוקי)\s*$",
     ]
     previous = None
     while previous != cleaned:
@@ -1092,104 +1097,6 @@ def _download_youtube_audio(paths: EditorPaths, youtube_url: str) -> Path:
     raise RuntimeError("yt-dlp completed, but no downloaded MP3 file was found")
 
 
-def _normalize_lookup_text(raw: str) -> str:
-    cleaned = html.unescape(str(raw or "")).replace("\xa0", " ").strip()
-    cleaned = cleaned.replace("–", "-").replace("—", "-").replace("|", "-")
-    cleaned = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", cleaned)
-    cleaned = re.sub(r"\b(?:official|lyrics?|karaoke|audio|video|live|mv|hd)\b", " ", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
-    return cleaned
-
-
-def _lookup_tokens(raw: str) -> set[str]:
-    normalized = _normalize_lookup_text(raw).lower()
-    return {
-        token
-        for token in re.split(r"[^0-9a-z\u0590-\u05FF]+", normalized)
-        if token
-    }
-
-
-def _text_similarity_score(candidate: str, expected_song: str, expected_artist: str) -> int:
-    normalized_candidate = _normalize_lookup_text(candidate).lower()
-    candidate_tokens = _lookup_tokens(normalized_candidate)
-    song_tokens = _lookup_tokens(expected_song)
-    artist_tokens = _lookup_tokens(expected_artist)
-
-    score = 0
-    song_phrase = _normalize_lookup_text(expected_song).lower()
-    artist_phrase = _normalize_lookup_text(expected_artist).lower()
-
-    if song_phrase and song_phrase in normalized_candidate:
-        score += 40
-    if artist_phrase and artist_phrase in normalized_candidate:
-        score += 28
-    if song_tokens:
-        score += 8 * len(song_tokens & candidate_tokens)
-        if song_tokens.issubset(candidate_tokens):
-            score += 16
-    if artist_tokens:
-        score += 6 * len(artist_tokens & candidate_tokens)
-        if artist_tokens.issubset(candidate_tokens):
-            score += 12
-
-    return score
-
-
-def _normalized_song_match_score(candidate: str, expected_song: str, expected_artist: str = "") -> int:
-    normalized_candidate = _normalize_lookup_text(candidate).lower()
-    normalized_song = _normalize_lookup_text(expected_song).lower()
-    normalized_artist = _normalize_lookup_text(expected_artist).lower()
-    if not normalized_song:
-        return 0
-    if normalized_candidate == "featured match":
-        return 50
-    if normalized_song not in normalized_candidate:
-        return 0
-    return _text_similarity_score(candidate, expected_song, expected_artist)
-
-
-def _project_name_from_lyrics_title(raw_title: str) -> str:
-    cleaned = html.unescape(str(raw_title or "")).strip()
-    if not cleaned:
-        return ""
-    cleaned = re.sub(r"^\s*\u05de\u05d9\u05dc\u05d9\u05dd\s+\u05dc\u05e9\u05d9\u05e8\s+", "", cleaned)
-    cleaned = re.sub(r"\s+».*$", "", cleaned)
-    cleaned = cleaned.replace("–", "-").replace("—", "-")
-    cleaned = re.sub(r"\s*-\s*", " - ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
-    return cleaned
-
-
-def _infer_song_and_artist(youtube_metadata: Mapping[str, str], fallback_name: str) -> tuple[str, str, str]:
-    raw_title = (
-        str(youtube_metadata.get("track", "")).strip()
-        or str(youtube_metadata.get("title", "")).strip()
-        or _clean_media_display_name(fallback_name)
-        or Path(fallback_name).stem
-    )
-    normalized_title = _normalize_lookup_text(raw_title)
-    artist = (
-        str(youtube_metadata.get("artist", "")).strip()
-        or str(youtube_metadata.get("uploader", "")).strip()
-        or str(youtube_metadata.get("channel", "")).strip()
-    )
-
-    segments = [segment.strip() for segment in re.split(r"\s[-/]\s", normalized_title) if segment.strip()]
-    if len(segments) >= 2:
-        left, right = segments[0], segments[1]
-        normalized_artist = _normalize_lookup_text(artist).lower()
-        if normalized_artist and normalized_artist in _normalize_lookup_text(left).lower():
-            return right, artist, normalized_title
-        if normalized_artist and normalized_artist in _normalize_lookup_text(right).lower():
-            return left, artist, normalized_title
-        inferred_artist = artist or left
-        inferred_song = right
-        return inferred_song, inferred_artist, normalized_title
-
-    return normalized_title, artist, normalized_title
-
-
 def _youtube_project_name_from_metadata(youtube_metadata: Mapping[str, str], fallback_name: str) -> str:
     cleaned_title = _clean_youtube_project_title(str(youtube_metadata.get("title", "")).strip())
     if cleaned_title:
@@ -1198,54 +1105,21 @@ def _youtube_project_name_from_metadata(youtube_metadata: Mapping[str, str], fal
     return fallback_title or Path(fallback_name).stem.strip()
 
 
-def _search_shirrim_results(query: str) -> list[dict[str, str]]:
-    search_query = str(query).strip()
-    if not search_query:
-        return []
-
-    try:
-        response = requests.get(
-            "https://shirrim.com/singers/israel-singers/",
-            params={"s": search_query},
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20,
-        )
-        response.raise_for_status()
-    except requests.RequestException:
-        return []
-
-    soup = BeautifulSoup(response.text, "html.parser")
-    seen_urls: set[str] = set()
-    results: list[dict[str, str]] = []
-    for link in soup.select('a[href*="/song-lyrics/"]'):
-        href = str(link.get("href", "")).strip()
-        if not href or href.endswith("/song-lyrics/") or href in seen_urls:
-            continue
-        seen_urls.add(href)
-        title = link.get_text(" ", strip=True)
-        if not title:
-            continue
-        results.append({"title": title, "url": href, "query": search_query})
-    return results
-
-
-
-
-
-
-
-
-
 def _normalize_lookup_text(raw: str) -> str:
     cleaned = html.unescape(str(raw or "")).replace("\xa0", " ").strip()
-    cleaned = cleaned.replace("\u2013", "-").replace("\u2014", "-").replace("|", "-")
+    cleaned = cleaned.replace("\u2013", "-").replace("\u2014", "-").replace("\uff5c", "-").replace("|", "-")
     cleaned = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", cleaned)
     cleaned = re.sub(r"https?://\S+", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(
-        r"\b(?:official|lyrics?|karaoke|audio|video|live|mv|hd|prod|production|version|remaster(?:ed)?)\b",
+        r"\b(?:official|lyrics?|karaoke|audio|video|live|mv|hd|prod|production|version|remaster(?:ed)?|clip)\b",
         " ",
         cleaned,
         flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(?:^|\s)(?:קליפ(?:\s+רשמי)?|קריוקי|אודיו)(?=\s|$)",
+        " ",
+        cleaned,
     )
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
     return cleaned
@@ -1323,6 +1197,18 @@ def _text_similarity_score(candidate: str, expected_song: str, expected_artist: 
     return score
 
 
+def _normalized_song_match_score(candidate: str, expected_song: str, expected_artist: str = "") -> int:
+    normalized_candidate = _normalize_lookup_text(candidate).lower()
+    normalized_song = _normalize_lookup_text(expected_song).lower()
+    if not normalized_song:
+        return 0
+    if normalized_candidate == "featured match":
+        return 50
+    if normalized_song not in normalized_candidate:
+        return 0
+    return _text_similarity_score(candidate, expected_song, expected_artist)
+
+
 def _project_name_from_lyrics_title(raw_title: str) -> str:
     cleaned = html.unescape(str(raw_title or "")).strip()
     if not cleaned:
@@ -1348,25 +1234,32 @@ def _infer_song_and_artist(youtube_metadata: Mapping[str, str], fallback_name: s
         or _clean_media_display_name(fallback_name)
         or Path(fallback_name).stem
     )
-    normalized_title = _hebrew_dash_title(raw_title) or _normalize_lookup_text(raw_title)
-    artist = (
-        str(youtube_metadata.get("artist", "")).strip()
-        or str(youtube_metadata.get("uploader", "")).strip()
+    cleaned_title = _clean_youtube_project_title(raw_title) or raw_title
+    normalized_title = _hebrew_dash_title(cleaned_title) or _normalize_lookup_text(cleaned_title)
+
+    raw_explicit_artist = str(youtube_metadata.get("artist", "")).strip()
+    explicit_artist = _hebrew_only_text(raw_explicit_artist) or _normalize_lookup_text(raw_explicit_artist)
+    raw_channel = (
+        str(youtube_metadata.get("uploader", "")).strip()
         or str(youtube_metadata.get("channel", "")).strip()
     )
-    artist = _hebrew_only_text(artist) or _normalize_lookup_text(artist)
+    channel_artist = _hebrew_only_text(raw_channel) or _normalize_lookup_text(raw_channel)
 
     segments = [segment.strip() for segment in re.split(r"\s*-\s*", normalized_title) if segment.strip()]
     if len(segments) >= 2:
         left, right = segments[0], segments[1]
-        normalized_artist = _normalize_lookup_text(artist).lower()
-        if normalized_artist and normalized_artist in _normalize_lookup_text(left).lower():
-            return right, artist, normalized_title
-        if normalized_artist and normalized_artist in _normalize_lookup_text(right).lower():
-            return left, artist, normalized_title
-        return right, artist or left, normalized_title
+        for candidate_artist in (explicit_artist, channel_artist):
+            norm_artist = _normalize_lookup_text(candidate_artist).lower()
+            if not norm_artist:
+                continue
+            if norm_artist in _normalize_lookup_text(left).lower():
+                return right, candidate_artist, normalized_title
+            if norm_artist in _normalize_lookup_text(right).lower():
+                return left, candidate_artist, normalized_title
+        # Default "Artist - Song" convention; do NOT overwrite `left` with generic uploader/channel name.
+        return right, left, normalized_title
 
-    return normalized_title, artist, normalized_title
+    return normalized_title, explicit_artist or channel_artist, normalized_title
 
 
 def _search_shirrim_results(query: str) -> list[dict[str, str]]:
@@ -1379,28 +1272,26 @@ def _search_shirrim_results(query: str) -> list[dict[str, str]]:
             "https://shirrim.com/singers/israel-singers/",
             params={"s": search_query},
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20,
+            timeout=5,
         )
         response.raise_for_status()
     except requests.RequestException:
         return []
 
     soup = BeautifulSoup(response.text, "html.parser")
-    
+
     # 1. Try to find the "Best Match" / Featured result first
-    # The featured result typically has a button like "למילות השיר ..."
     featured_link = None
     for link in soup.find_all("a", href=True):
         text = link.get_text(" ", strip=True)
-        if "למילות השיר" in text and "/song-lyrics/" in link['href']:
-            featured_link = link['href']
+        if "למילים השיר" in text and "/song-lyrics/" in link["href"]:
+            featured_link = link["href"]
             break
-    
+
     seen_urls: set[str] = set()
     results: list[dict[str, str]] = []
-    
+
     if featured_link:
-        # Add featured result as the very first entry
         results.append({"title": "Featured Match", "url": featured_link, "query": search_query})
         seen_urls.add(featured_link)
 
@@ -1421,27 +1312,28 @@ def _search_shirrim_results(query: str) -> list[dict[str, str]]:
         results.append({"title": title, "url": href, "query": search_query})
     return results
 
+
 def _search_shirrim_artist_page(artist: str, song: str) -> list[dict[str, str]]:
     """Find song links on a specific artist's profile page."""
     if not artist:
         return []
-    
-    # 1. Find artist slug via search
+
     artist_slug = ""
     try:
         resp = requests.get(
             "https://shirrim.com/singers/israel-singers/",
             params={"s": artist},
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=10,
+            timeout=5,
         )
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
-        # Look for links that go to /singers/<slug>/
         for link in soup.select('a[href*="/singers/"]'):
             href = link.get("href", "")
-            if "/song-lyrics/" in href: continue # skip songs
-            if "israel-singers" in href: continue # skip main page
+            if "/song-lyrics/" in href:
+                continue
+            if "israel-singers" in href:
+                continue
             link_text = link.get_text().lower()
             if artist.lower() in link_text:
                 artist_slug = href.rstrip("/")
@@ -1452,45 +1344,196 @@ def _search_shirrim_artist_page(artist: str, song: str) -> list[dict[str, str]]:
     if not artist_slug:
         return []
 
-    # 2. Fetch artist page and find songs
     try:
         resp = requests.get(
             artist_slug,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=10,
+            timeout=5,
         )
         resp.raise_for_status()
         soup = BeautifulSoup(resp.text, "html.parser")
         results = []
         for link in soup.select('a[href*="/song-lyrics/"]'):
             title = link.get_text(" ", strip=True)
-            if not title: continue
+            if not title:
+                continue
             results.append({"title": title, "url": link.get("href"), "query": song})
         return results
     except Exception:
         return []
 
 
-def _discover_project_details_from_youtube(youtube_url: str, fallback_name: str) -> dict[str, str]:
+def _discover_lyrics_by_song_artist(
+    expected_song: str,
+    expected_artist: str,
+    *,
+    config_path: Path | None = None,
+    allow_swap: bool = True,
+) -> dict[str, str]:
+    """Discover lyrics across DDG (Shironet, Nagnu, Tab4U, Shirrim) and direct searches."""
+    song_query = _hebrew_only_text(expected_song) or _normalize_lookup_text(expected_song) or str(expected_song).strip()
+    artist_filter = _hebrew_only_text(expected_artist) or _normalize_lookup_text(expected_artist) or str(expected_artist).strip()
+    if not song_query:
+        return {"lyrics_text": "", "lyrics_source_url": "", "lyrics_title": "", "project_name": ""}
+
+    # Strategy 1: DuckDuckGo discovery across supported lyrics sites
+    ddg_results = _ddg_search_lyrics_url(song_query, artist_filter, max_results=16)
+
+    ddg_shironet_url = _ddg_pick_song_url_for_site("shironet.mako.co.il", ddg_results) if ddg_results else None
+    LOGGER.info("DDG shironet URL: %s", ddg_shironet_url or "<none>")
+    if ddg_shironet_url and "prfid=" in ddg_shironet_url and "wrkid=" in ddg_shironet_url:
+        try:
+            payload = _fetch_shironet_lyrics_from_url(
+                ddg_shironet_url,
+                song=song_query,
+                artist=artist_filter,
+                config_path=config_path,
+            )
+            text = str(payload.get("lyrics", "")).strip()
+            if text:
+                LOGGER.info("Found lyrics via DDG shironet URL: %s", ddg_shironet_url)
+                return {
+                    "lyrics_text": text,
+                    "lyrics_source_url": str(payload.get("source_url", "")).strip() or ddg_shironet_url,
+                    "lyrics_title": "",
+                    "project_name": "",
+                }
+        except Exception as exc:
+            LOGGER.warning("DDG shironet URL fetch failed: %s", exc)
+
+    ddg_nagnu_url = _ddg_pick_song_url_for_site("nagnu.co.il", ddg_results) if ddg_results else None
+    if ddg_nagnu_url:
+        try:
+            payload = _fetch_nagnu_lyrics_from_url(
+                ddg_nagnu_url,
+                song=song_query,
+                artist=artist_filter,
+                config_path=config_path,
+            )
+            text = str(payload.get("lyrics", "")).strip()
+            if text:
+                LOGGER.info("Found lyrics via DDG nagnu URL: %s", ddg_nagnu_url)
+                return {
+                    "lyrics_text": text,
+                    "lyrics_source_url": str(payload.get("source_url", "")).strip() or ddg_nagnu_url,
+                    "lyrics_title": str(payload.get("title", "")).strip(),
+                    "project_name": "",
+                }
+        except Exception as exc:
+            LOGGER.warning("DDG nagnu URL fetch failed: %s", exc)
+
+    ddg_tab4u_url = _ddg_pick_song_url_for_site("tab4u.com", ddg_results) if ddg_results else None
+    if ddg_tab4u_url and ("/lyrics/songs/" in ddg_tab4u_url or "/tabs/songs/" in ddg_tab4u_url):
+        try:
+            payload = _fetch_tab4u_lyrics_from_url(
+                ddg_tab4u_url,
+                song=song_query,
+                artist=artist_filter,
+                config_path=config_path,
+            )
+            text = str(payload.get("lyrics", "")).strip()
+            if text:
+                LOGGER.info("Found lyrics via DDG tab4u URL: %s", ddg_tab4u_url)
+                return {
+                    "lyrics_text": text,
+                    "lyrics_source_url": str(payload.get("source_url", "")).strip() or ddg_tab4u_url,
+                    "lyrics_title": str(payload.get("title", "")).strip(),
+                    "project_name": "",
+                }
+        except Exception as exc:
+            LOGGER.warning("DDG tab4u URL fetch failed: %s", exc)
+
+    # Strategy 2: Direct shironet search
+    LOGGER.info("Trying direct shironet search for: %s - %s", artist_filter or "?", song_query)
+    shironet_result = _direct_search_shironet(song_query, artist_filter)
+    if shironet_result.get("success") and shironet_result.get("lyrics_text", "").strip():
+        LOGGER.info("Found lyrics on shironet via direct search")
+        return {
+            "lyrics_text": str(shironet_result.get("lyrics_text", "")).strip(),
+            "lyrics_source_url": str(shironet_result.get("source_url", "")).strip(),
+            "lyrics_title": "",
+            "project_name": "",
+        }
+
+    # Strategy 3: Direct tab4u search
+    LOGGER.info("Trying direct tab4u search for: %s - %s", artist_filter or "?", song_query)
+    tab4u_result = _direct_search_tab4u(song_query, artist_filter)
+    if tab4u_result.get("success") and tab4u_result.get("lyrics_text", "").strip():
+        LOGGER.info("Found lyrics on tab4u via direct search")
+        return {
+            "lyrics_text": str(tab4u_result.get("lyrics_text", "")).strip(),
+            "lyrics_source_url": str(tab4u_result.get("source_url", "")).strip(),
+            "lyrics_title": "",
+            "project_name": "",
+        }
+
+    # Strategy 4: Shirrim fallback
+    scored_results: list[tuple[int, dict[str, str]]] = []
+    if artist_filter:
+        for result in _search_shirrim_artist_page(artist_filter, song_query):
+            score = _normalized_song_match_score(result["title"], song_query, artist_filter)
+            if score > 0:
+                scored_results.append((score, result))
+
+    if not scored_results:
+        for query in [f"{song_query} {artist_filter}".strip(), song_query]:
+            if not query:
+                continue
+            for result in _search_shirrim_results(query):
+                score = _normalized_song_match_score(result["title"], song_query, artist_filter)
+                if score > 0:
+                    scored_results.append((score, result))
+            if scored_results:
+                break
+
+    if scored_results:
+        scored_results.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_result = scored_results[0]
+        if best_score >= 40:
+            try:
+                lyrics_payload = _fetch_shirrim_lyrics(best_result["url"])
+                matched_song = str(lyrics_payload.get("title", "")).strip() or str(best_result.get("title", "")).strip()
+                matched_score = _normalized_song_match_score(matched_song, song_query, artist_filter)
+                if matched_score >= 40:
+                    project_name = (
+                        _project_name_from_lyrics_title(lyrics_payload.get("title", ""))
+                        or _project_name_from_lyrics_title(best_result.get("title", ""))
+                    )
+                    return {
+                        "lyrics_text": str(lyrics_payload.get("lyrics", "")).strip(),
+                        "lyrics_source_url": str(lyrics_payload.get("source_url", "")).strip(),
+                        "lyrics_title": str(lyrics_payload.get("title", "")).strip(),
+                        "project_name": project_name,
+                    }
+            except Exception as exc:
+                LOGGER.warning("Failed to fetch lyrics from shirrim %s: %s", best_result["url"], exc)
+
+    # Strategy 5: If title had "A - B" in Song - Artist order, try swapped once
+    if allow_swap and artist_filter and artist_filter != song_query:
+        LOGGER.info("Retrying lyrics search with swapped song/artist: %s - %s", song_query, artist_filter)
+        return _discover_lyrics_by_song_artist(
+            artist_filter,
+            song_query,
+            config_path=config_path,
+            allow_swap=False,
+        )
+
+    return {"lyrics_text": "", "lyrics_source_url": "", "lyrics_title": "", "project_name": ""}
+
+
+def _discover_project_details_from_youtube(
+    youtube_url: str,
+    fallback_name: str,
+    config_path: Path | None = None,
+) -> dict[str, str]:
     youtube_metadata = _fetch_youtube_metadata(youtube_url)
     raw_video_title = str(youtube_metadata.get("title", "")).strip()
     cleaned_video_title = _clean_youtube_project_title(raw_video_title)
     LOGGER.info("YouTube video title extracted: %s", raw_video_title or "<missing>")
     LOGGER.info("YouTube project title cleaned: %s", cleaned_video_title or "<fallback>")
-    expected_song, expected_artist, normalized_title = _infer_song_and_artist(youtube_metadata, fallback_name)
+    expected_song, expected_artist, _ = _infer_song_and_artist(youtube_metadata, fallback_name)
     youtube_project_name = _youtube_project_name_from_metadata(youtube_metadata, fallback_name)
-    song_query = _hebrew_only_text(expected_song) or _normalize_lookup_text(expected_song)
-    artist_filter = _hebrew_only_text(expected_artist) or _normalize_lookup_text(expected_artist)
-    if not song_query:
-        return {
-            "lyrics_text": "",
-            "project_name": "",
-            "youtube_project_name": youtube_project_name,
-            "lyrics_source_url": "",
-            "lyrics_title": "",
-            "youtube_title": raw_video_title,
-            "youtube_artist": str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip(),
-        }
+    youtube_artist = str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip()
 
     base_payload = {
         "lyrics_text": "",
@@ -1499,121 +1542,36 @@ def _discover_project_details_from_youtube(youtube_url: str, fallback_name: str)
         "lyrics_source_url": "",
         "lyrics_title": "",
         "youtube_title": raw_video_title,
-        "youtube_artist": str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip(),
+        "youtube_artist": youtube_artist,
     }
 
-    scored_results: list[tuple[int, dict[str, str]]] = []
-    
-    # Strategy 1a: DuckDuckGo-discovered shironet URL (primary source)
-    ddg_results = _ddg_search_lyrics_url(expected_song, expected_artist, max_results=16)
-    ddg_shironet_url = _ddg_pick_url_for_site("shironet.mako.co.il", ddg_results) if ddg_results else None
-    LOGGER.info("DDG shironet URL: %s", ddg_shironet_url or "<none>")
-    if ddg_shironet_url and "prfid=" in ddg_shironet_url and "wrkid=" in ddg_shironet_url:
-        try:
-            payload = _fetch_shironet_lyrics_from_url(
-                ddg_shironet_url,
-                song=expected_song,
-                artist=expected_artist,
-                config_path=base_paths.config_path,
-            )
-            text = str(payload.get("lyrics", "")).strip()
-            if text:
-                LOGGER.info("Found lyrics via DDG shironet URL: %s", ddg_shironet_url)
-                return {
-                    "lyrics_text": text,
-                    "project_name": "",
-                    "youtube_project_name": youtube_project_name,
-                    "lyrics_source_url": str(payload.get("source_url", "")).strip() or ddg_shironet_url,
-                    "lyrics_title": "",
-                    "youtube_title": str(youtube_metadata.get("title", "")).strip(),
-                    "youtube_artist": str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip(),
-                }
-        except Exception as exc:
-            LOGGER.warning("DDG shironet URL fetch failed: %s", exc)
-
-    # Strategy 1b: Direct shironet search (fallback if DDG URL didn't yield lyrics)
-    if expected_artist:
-        LOGGER.info("Trying direct shironet search for: %s - %s", expected_artist, expected_song)
-    else:
-        LOGGER.info("Trying direct shironet search for: %s", expected_song)
-    shironet_result = _direct_search_shironet(expected_song, expected_artist or "")
-    if shironet_result.get("success") and shironet_result.get("lyrics_text", "").strip():
-        LOGGER.info("Found lyrics on shironet via direct search")
-        return {
-            "lyrics_text": str(shironet_result.get("lyrics_text", "")).strip(),
-            "project_name": "",
-            "youtube_project_name": youtube_project_name,
-            "lyrics_source_url": str(shironet_result.get("source_url", "")).strip(),
-            "lyrics_title": "",
-            "youtube_title": str(youtube_metadata.get("title", "")).strip(),
-            "youtube_artist": str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip(),
-        }
-    
-    # Strategy 2: Shirrim Artist Page Search
-    if expected_artist:
-        LOGGER.info("Trying shirrim artist page search for: %s", expected_artist)
-        for result in _search_shirrim_artist_page(expected_artist, expected_song):
-            score = _normalized_song_match_score(result["title"], song_query, artist_filter)
-            if score > 0:
-                scored_results.append((score, result))
-    
-    # Strategy 3: Shirrim General Search
-    if not scored_results:
-        queries = [
-            f"{song_query} {artist_filter}".strip(),
-            song_query,
-        ]
-        for query in queries:
-            if not query:
-                continue
-            LOGGER.info("Trying shirrim search with query: %s", query)
-            for result in _search_shirrim_results(query):
-                score = _normalized_song_match_score(result["title"], song_query, artist_filter)
-                if score > 0:
-                    scored_results.append((score, result))
-            if scored_results:
-                break
-
-    if not scored_results:
-        LOGGER.info("No suitable song matches found on shirrim")
+    if not (_hebrew_only_text(expected_song) or _normalize_lookup_text(expected_song)):
         return base_payload
 
-    scored_results.sort(key=lambda item: item[0], reverse=True)
-    best_score, best_result = scored_results[0]
-    LOGGER.info("Best shirrim match: %s (Score: %d)", best_result["title"], best_score)
-    if best_score < 40:
-        LOGGER.info("Best score %d is below threshold (40)", best_score)
-        return base_payload
-
-    try:
-        lyrics_payload = _fetch_shirrim_lyrics(best_result["url"])
-    except Exception as exc:
-        LOGGER.error("Failed to fetch lyrics from %s: %s", best_result["url"], exc)
-        return base_payload
-
-    matched_song = str(lyrics_payload.get("title", "")).strip() or str(best_result.get("title", "")).strip()
-    matched_score = _normalized_song_match_score(matched_song, song_query, artist_filter)
-    if matched_score < 40:
-        LOGGER.info("Matched song %s score %d is below threshold (40)", matched_song, matched_score)
-        return base_payload
-
-    project_name = (
-        _project_name_from_lyrics_title(lyrics_payload.get("title", ""))
-        or _project_name_from_lyrics_title(best_result.get("title", ""))
+    found = _discover_lyrics_by_song_artist(
+        expected_song,
+        expected_artist,
+        config_path=config_path,
+        allow_swap=True,
     )
-    LOGGER.info("Successfully discovered project: %s", project_name)
+    if not found.get("lyrics_text"):
+        return base_payload
+
     return {
-        "lyrics_text": str(lyrics_payload.get("lyrics", "")).strip(),
-        "project_name": project_name,
+        "lyrics_text": found["lyrics_text"],
+        "project_name": found.get("project_name", ""),
         "youtube_project_name": youtube_project_name,
-        "lyrics_source_url": str(lyrics_payload.get("source_url", "")).strip(),
-        "lyrics_title": str(lyrics_payload.get("title", "")).strip(),
-        "youtube_title": str(youtube_metadata.get("title", "")).strip(),
-        "youtube_artist": str(youtube_metadata.get("artist", "") or youtube_metadata.get("uploader", "")).strip(),
+        "lyrics_source_url": found.get("lyrics_source_url", ""),
+        "lyrics_title": found.get("lyrics_title", ""),
+        "youtube_title": raw_video_title,
+        "youtube_artist": youtube_artist,
     }
 
 
-def _discover_project_details_from_audio_filename(audio_filename: str) -> dict[str, str]:
+def _discover_project_details_from_audio_filename(
+    audio_filename: str,
+    config_path: Path | None = None,
+) -> dict[str, str]:
     original_name = str(audio_filename or "").strip()
     source_stem = Path(original_name).stem.strip() or _clean_media_display_name(original_name)
     project_name = source_stem or "Project"
@@ -1625,96 +1583,17 @@ def _discover_project_details_from_audio_filename(audio_filename: str) -> dict[s
         if len(parts) == 2 and parts[0] and parts[1]:
             artist, song = parts[0], parts[1]
 
-    song_query = _hebrew_only_text(song) or _normalize_lookup_text(song)
-    artist_filter = _hebrew_only_text(artist) or _normalize_lookup_text(artist)
-
-    base_payload = {
-        "project_name": project_name,
-        "lyrics_text": "",
-        "lyrics_source_url": "",
-        "lyrics_title": "",
-        "source_query": song,
-        "source_artist": artist,
-    }
-
-    # Strategy 1a: DuckDuckGo-discovered shironet URL (primary source)
-    ddg_results = _ddg_search_lyrics_url(song, artist, max_results=16)
-    ddg_shironet_url = _ddg_pick_url_for_site("shironet.mako.co.il", ddg_results) if ddg_results else None
-    LOGGER.info("DDG shironet URL: %s", ddg_shironet_url or "<none>")
-    if ddg_shironet_url and "prfid=" in ddg_shironet_url and "wrkid=" in ddg_shironet_url:
-        try:
-            payload = _fetch_shironet_lyrics_from_url(
-                ddg_shironet_url,
-                song=song,
-                artist=artist,
-                config_path=base_paths.config_path,
-            )
-            text = str(payload.get("lyrics", "")).strip()
-            if text:
-                LOGGER.info("Found lyrics via DDG shironet URL: %s", ddg_shironet_url)
-                return {
-                    "project_name": project_name,
-                    "lyrics_text": text,
-                    "lyrics_source_url": str(payload.get("source_url", "")).strip() or ddg_shironet_url,
-                    "lyrics_title": "",
-                    "source_query": song,
-                    "source_artist": artist,
-                }
-        except Exception as exc:
-            LOGGER.warning("DDG shironet URL fetch failed: %s", exc)
-
-    # Strategy 1b: Direct shironet search (fallback if DDG URL didn't yield lyrics)
-    LOGGER.info("Trying direct shironet search for: %s - %s", artist or "?", song)
-    shironet_result = _direct_search_shironet(song, artist)
-    if shironet_result.get("success") and shironet_result.get("lyrics_text", "").strip():
-        LOGGER.info("Found lyrics on shironet via direct search")
-        return {
-            "project_name": project_name,
-            "lyrics_text": str(shironet_result.get("lyrics_text", "")).strip(),
-            "lyrics_source_url": str(shironet_result.get("source_url", "")).strip(),
-            "lyrics_title": "",
-            "source_query": song,
-            "source_artist": artist,
-        }
-
-    # Strategy 2: Shirrim search
-    scored_results: list[tuple[int, dict[str, str]]] = []
-    queries = [
-        f"{song_query} {artist_filter}".strip(),
-        song_query,
-    ]
-    for query in queries:
-        if not query:
-            continue
-        LOGGER.info("Trying shirrim search with query: %s", query)
-        for result in _search_shirrim_results(query):
-            score = _normalized_song_match_score(result["title"], song_query, artist_filter)
-            if score > 0:
-                scored_results.append((score, result))
-        if scored_results:
-            break
-
-    if not scored_results:
-        return base_payload
-
-    scored_results.sort(key=lambda item: item[0], reverse=True)
-    best_score, best_result = scored_results[0]
-    LOGGER.info("Best shirrim match: %s (Score: %d)", best_result["title"], best_score)
-    if best_score < 40:
-        LOGGER.info("Best score %d is below threshold (40)", best_score)
-        return base_payload
-
-    try:
-        lyrics_payload = _fetch_shirrim_lyrics(best_result["url"])
-    except Exception as exc:
-        LOGGER.error("Failed to fetch lyrics from %s: %s", best_result["url"], exc)
-        return base_payload
-
+    found = _discover_lyrics_by_song_artist(
+        song,
+        artist,
+        config_path=config_path,
+        allow_swap=True,
+    )
     return {
         "project_name": project_name,
-        "lyrics_text": str(lyrics_payload.get("lyrics", "")).strip(),
-        "lyrics_source_url": str(lyrics_payload.get("source_url", "")).strip(),
-        "lyrics_title": str(lyrics_payload.get("title", "")).strip(),
+        "lyrics_text": found.get("lyrics_text", ""),
+        "lyrics_source_url": found.get("lyrics_source_url", ""),
+        "lyrics_title": found.get("lyrics_title", ""),
         "source_query": song,
         "source_artist": artist,
     }
@@ -1755,7 +1634,7 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
         response = requests.get(
             normalized_url,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20,
+            timeout=8,
         )
         response.raise_for_status()
     except requests.RequestException as exc:
@@ -1770,7 +1649,7 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
 
     lyrics_prefix = "\u05d4\u05de\u05d9\u05dc\u05d9\u05dd \u05e9\u05dc \u05d4\u05e9\u05d9\u05e8"
     lyrics_container = None
-    
+
     # Strategy 1: Search for the specific lyrics container with the expected prefix
     for candidate in soup.select("div.jet-listing-dynamic-field__content"):
         text = candidate.get_text("\n", strip=True)
@@ -1782,22 +1661,19 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
     if lyrics_container is None:
         for element in soup.find_all(["p", "div", "span"]):
             if "המילים של השיר:" in element.get_text():
-                # The lyrics usually follow in the next few paragraphs or siblings
-                # We'll try to capture the content after this marker
                 lyrics_lines = []
                 curr = element.find_next()
                 while curr:
-                    if curr.name == "h2" or curr.name == "h3": # Stop at next heading
+                    if curr.name == "h2" or curr.name == "h3":
                         break
                     text = curr.get_text("\n", strip=True)
                     if text:
                         lyrics_lines.append(text)
                     curr = curr.find_next()
-                
+
                 if lyrics_lines:
                     lyrics_text = "\n\n".join(lyrics_lines).strip()
                     if len(lyrics_text) > 50:
-                        # We've effectively found the lyrics
                         title = ""
                         title_node = soup.select_one("h1.elementor-heading-title")
                         if title_node:
@@ -1812,18 +1688,16 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
     if lyrics_container is None:
         candidates = soup.select("div.jet-listing-dynamic-field__content")
         if not candidates:
-            # If no jet-listing divs, search in main content
             main = soup.select_one("main") or soup.select_one("article") or soup.body
             candidates = [main] if main else []
-            
+
         best_text = ""
         for candidate in candidates:
             text = candidate.get_text("\n", strip=True)
             if len(text) > len(best_text) and text.count("\n") > 2:
                 best_text = text
-        
+
         if len(best_text) > 50:
-            # Clean up the prefix if present
             lyrics_text = best_text.replace(f"{lyrics_prefix}:", "", 1).strip()
             title = ""
             title_node = soup.select_one("h1.elementor-heading-title")
@@ -1835,7 +1709,6 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
                 "source_url": normalized_url,
             }
 
-    # Final attempt using the original logic if lyrics_container was found in strategy 1
     if lyrics_container is None:
         lyrics_url = _find_shirrim_lyrics_link(soup, normalized_url)
         if lyrics_url and lyrics_url != normalized_url:
@@ -1876,10 +1749,12 @@ def _fetch_shirrim_lyrics(shirrim_url: str) -> dict[str, str]:
 
 
 def _parse_song_artist(project_name: str) -> tuple[str, str]:
-    parts = [p.strip() for p in project_name.split(" - ", 1)]
+    """Parse 'Artist - Song' project names into (song, artist)."""
+    cleaned = str(project_name or "").strip()
+    parts = [p.strip() for p in re.split(r"\s[-–—]\s", cleaned, maxsplit=1)]
     if len(parts) >= 2 and parts[0] and parts[1]:
-        return parts[0], parts[1]
-    return project_name, ""
+        return parts[1], parts[0]
+    return cleaned, ""
 
 
 _HEBREW_TO_LATIN: dict[str, str] = {
@@ -1943,15 +1818,62 @@ def _llm_extract_or_empty(page_text: str, song: str, artist: str, config_path: A
         return ""
 
 
-_LYRICS_FETCH_TIMEOUT = 5
+_LYRICS_FETCH_TIMEOUT = 8
 _LYRICS_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
     "Accept-Language": "he-IL,he;q=0.9,en;q=0.8",
 }
 
+_TAB4U_SECTION_LABEL_RE = re.compile(
+    r"^(?:פתיחה|מעבר|פזמון|סיום|גשר|סולו|אינטרו|אקורדים|בית\s*[א-ת0-9]*)\b[^:]{0,80}:.*$"
+    r"|^[A-G][#b]?[A-Za-z0-9/+]*:\s*[xX0-9\s]+$"
+)
 
 
-# ----- nagnu.co.il: removed — Qwik SPA, no server-side search -----
+def _is_blocked_html(status_code: int, text: str) -> bool:
+    if status_code in {403, 429, 503}:
+        return True
+    lowered = text[:2000].lower()
+    return "radware block page" in lowered or "captcha.perfdrive.com" in lowered
+
+
+def _http_get(
+    url: str,
+    *,
+    params: Mapping[str, Any] | None = None,
+    timeout: int = _LYRICS_FETCH_TIMEOUT,
+    allow_browser_tls_fallback: bool = False,
+) -> Any:
+    """Fetch a URL with requests, falling back to browser TLS impersonation when WAF-blocked."""
+    try:
+        resp = requests.get(url, params=params, headers=_LYRICS_HEADERS, timeout=timeout)
+    except requests.RequestException:
+        if not allow_browser_tls_fallback:
+            raise
+        resp = None
+
+    if resp is not None and not _is_blocked_html(resp.status_code, resp.text):
+        resp.raise_for_status()
+        return resp
+
+    if allow_browser_tls_fallback:
+        try:
+            import primp
+            prepared_url = requests.Request("GET", url, params=params).prepare().url or url
+            client = primp.Client(impersonate="random", timeout=timeout)
+            primp_resp = client.get(prepared_url)
+            if getattr(primp_resp, "status_code", 0) == 200 and not _is_blocked_html(
+                primp_resp.status_code, getattr(primp_resp, "text", "")
+            ):
+                return primp_resp
+        except Exception as exc:
+            LOGGER.debug("Browser TLS fallback failed for %s: %s", url, exc)
+
+    if resp is not None:
+        resp.raise_for_status()
+        if _is_blocked_html(resp.status_code, resp.text):
+            raise RuntimeError(f"Blocked by remote site while fetching {url}")
+    raise RuntimeError(f"Failed to fetch {url}")
 
 
 def _fetch_shironet_lyrics_from_url(
@@ -1967,9 +1889,8 @@ def _fetch_shironet_lyrics_from_url(
     if hostname != "shironet.mako.co.il":
         raise ValueError("Not a shironet.mako.co.il URL")
     try:
-        resp = requests.get(url, headers=_LYRICS_HEADERS, timeout=_LYRICS_FETCH_TIMEOUT)
-        resp.raise_for_status()
-    except requests.RequestException as exc:
+        resp = _http_get(url, timeout=_LYRICS_FETCH_TIMEOUT, allow_browser_tls_fallback=True)
+    except (requests.RequestException, RuntimeError) as exc:
         raise RuntimeError(f"Failed to fetch shironet page: {exc}") from exc
 
     soup = BeautifulSoup(resp.content, "html.parser")
@@ -2018,16 +1939,16 @@ def _fetch_shironet_lyrics_from_url(
 def _direct_search_shironet(song: str, artist: str) -> dict[str, str]:
     """Search shironet.mako.co.il for the song and return lyrics."""
     search_url = "https://shironet.mako.co.il/searchSongs"
-    queries = []
-    if song and artist:
-        queries.append(f"{song} {artist}")
-    if song:
-        queries.append(song)
-    if artist and artist != song:
-        queries.append(artist)
-
     song_normalized = _hebrew_only_text(song) or _normalize_lookup_text(song) or song
     artist_normalized = _hebrew_only_text(artist) or _normalize_lookup_text(artist) or artist
+
+    queries = []
+    if song_normalized:
+        queries.append(song_normalized)
+    if song and song != song_normalized:
+        queries.append(song)
+    if song and artist:
+        queries.append(f"{song} {artist}")
 
     seen_prfid_wrkid: set[tuple[str, str]] = set()
     scored: list[tuple[int, str]] = []
@@ -2036,9 +1957,13 @@ def _direct_search_shironet(song: str, artist: str) -> dict[str, str]:
         if not query.strip():
             continue
         try:
-            resp = requests.get(search_url, params={"q": query, "type": "lyrics"}, headers=_LYRICS_HEADERS, timeout=_LYRICS_FETCH_TIMEOUT)
-            resp.raise_for_status()
-        except requests.RequestException:
+            resp = _http_get(
+                search_url,
+                params={"q": query, "type": "lyrics"},
+                timeout=_LYRICS_FETCH_TIMEOUT,
+                allow_browser_tls_fallback=True,
+            )
+        except (requests.RequestException, RuntimeError):
             continue
 
         soup = BeautifulSoup(resp.content, "html.parser")
@@ -2046,8 +1971,8 @@ def _direct_search_shironet(song: str, artist: str) -> dict[str, str]:
             href = a["href"]
             if "type=lyrics" not in href or "wrkid" not in href:
                 continue
-            prfid_match = re.search(r'prfid=(\d+)', href)
-            wrkid_match = re.search(r'wrkid=(\d+)', href)
+            prfid_match = re.search(r"prfid=(\d+)", href)
+            wrkid_match = re.search(r"wrkid=(\d+)", href)
             if not prfid_match or not wrkid_match:
                 continue
             key = (prfid_match.group(1), wrkid_match.group(1))
@@ -2056,17 +1981,14 @@ def _direct_search_shironet(song: str, artist: str) -> dict[str, str]:
             seen_prfid_wrkid.add(key)
 
             song_title = a.get_text(strip=True)
-            # Find the sibling/parent artist link
-            artist_el = a.find_next("a", class_="search_link_name_big", href=True)
-            artist_name = artist_el.get_text(strip=True) if artist_el else ""
+            artist_name = ""
+            next_link = a.find_next("a", class_="search_link_name_big", href=True)
+            if next_link is not None and "wrkid" not in str(next_link.get("href", "")):
+                artist_name = next_link.get_text(strip=True)
 
-            # Combine song + artist like "מאיה - שלום חנוך" for matching
             combined_candidate = f"{song_title} {artist_name}".strip()
             score = _normalized_song_match_score(combined_candidate, song_normalized, artist_normalized)
-            # If combined match is weak, also give partial credit for artist match alone
-            if score <= 0 and artist_normalized and artist_normalized in _normalize_lookup_text(artist_name).lower():
-                score = 10
-            if score > 0:
+            if score >= 40:
                 scored.append((score, f"https://shironet.mako.co.il{href}"))
 
         if scored:
@@ -2087,24 +2009,228 @@ def _direct_search_shironet(song: str, artist: str) -> dict[str, str]:
         return {"source": "shironet.mako.co.il", "lyrics_text": "", "source_url": best_url, "success": False, "error": str(exc)}
 
 
+def _fetch_nagnu_lyrics_from_url(
+    url: str,
+    *,
+    song: str = "",
+    artist: str = "",
+    config_path: Any = None,
+) -> dict[str, str]:
+    """Fetch lyrics from a nagnu.co.il song page."""
+    from urllib.parse import unquote
+
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower().replace("www.", "")
+    if hostname != "nagnu.co.il":
+        raise ValueError("Not a nagnu.co.il URL")
+
+    decoded_path = unquote(parsed.path).rstrip("/")
+    candidate_urls = [url]
+    if decoded_path.endswith("/אקורדים"):
+        base_path = decoded_path[:-len("/אקורדים")]
+        if base_path:
+            candidate_urls.insert(0, f"{parsed.scheme}://{parsed.netloc}{base_path}")
+
+    last_exc: Exception | None = None
+    for target_url in candidate_urls:
+        try:
+            resp = _http_get(target_url, timeout=_LYRICS_FETCH_TIMEOUT)
+        except (requests.RequestException, RuntimeError) as exc:
+            last_exc = exc
+            continue
+
+        soup = BeautifulSoup(resp.content, "html.parser")
+        lyrics_text = ""
+        for sel in ("article section.whitespace-pre-wrap", "section.whitespace-pre-wrap"):
+            container = soup.select_one(sel)
+            if container:
+                raw = container.get_text("\n", strip=False)
+                lines = [
+                    re.sub(r"\s+", " ", line).strip()
+                    for line in raw.splitlines()
+                    if line.strip() and not _has_chords_only(line)
+                ]
+                candidate = "\n".join(lines).strip()
+                if sum(1 for c in candidate if ord(c) > 0x0590) >= 20:
+                    lyrics_text = candidate
+                    break
+
+        extraction_method = "selector"
+        if (not lyrics_text or sum(1 for c in lyrics_text if ord(c) > 0x0590) < 20) and config_path:
+            page_text = _page_visible_text(soup)
+            llm_text = _llm_extract_or_empty(page_text, song, artist, config_path)
+            if llm_text:
+                lyrics_text = llm_text
+                extraction_method = "llm"
+
+        if lyrics_text and sum(1 for c in lyrics_text if ord(c) > 0x0590) >= 20:
+            title_el = soup.select_one("h1")
+            title = title_el.get_text(" ", strip=True) if title_el else ""
+            return {
+                "lyrics": lyrics_text,
+                "title": title,
+                "source_url": target_url,
+                "extraction_method": extraction_method,
+            }
+
+    if last_exc is not None:
+        raise RuntimeError(f"Failed to fetch nagnu page: {last_exc}") from last_exc
+    raise RuntimeError("Could not locate lyrics on nagnu.co.il URL")
+
+
+def _fetch_tab4u_lyrics_from_url(
+    url: str,
+    *,
+    song: str = "",
+    artist: str = "",
+    config_path: Any = None,
+) -> dict[str, str]:
+    """Fetch lyrics from a tab4u.com song or lyrics page."""
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower().replace("www.", "")
+    if hostname != "tab4u.com":
+        raise ValueError("Not a tab4u.com URL")
+    try:
+        resp = _http_get(url, timeout=_LYRICS_FETCH_TIMEOUT)
+    except (requests.RequestException, RuntimeError) as exc:
+        raise RuntimeError(f"Failed to fetch tab4u page: {exc}") from exc
+
+    soup = BeautifulSoup(resp.content, "html.parser")
+    lines: list[str] = []
+    for cell in soup.select("td.song_only, td.song"):
+        text = re.sub(r"\s+", " ", cell.get_text(" ", strip=True).replace("\xa0", " ")).strip()
+        if not text:
+            continue
+        if _has_chords_only(text) or _TAB4U_SECTION_LABEL_RE.match(text):
+            continue
+        lines.append(text)
+
+    lyrics_text = "\n".join(lines).strip()
+    extraction_method = "selector"
+    if (not lyrics_text or sum(1 for c in lyrics_text if ord(c) > 0x0590) < 20) and config_path:
+        page_text = _page_visible_text(soup)
+        llm_text = _llm_extract_or_empty(page_text, song, artist, config_path)
+        if llm_text:
+            lyrics_text = llm_text
+            extraction_method = "llm"
+
+    if not lyrics_text or sum(1 for c in lyrics_text if ord(c) > 0x0590) < 20:
+        raise RuntimeError("Could not locate lyrics on tab4u.com URL")
+
+    title_el = soup.select_one("h1")
+    title = title_el.get_text(" ", strip=True) if title_el else ""
+    return {
+        "lyrics": lyrics_text,
+        "title": title,
+        "source_url": url,
+        "extraction_method": extraction_method,
+    }
+
+
+def _direct_search_tab4u(song: str, artist: str) -> dict[str, str]:
+    """Search tab4u.com for the song and return lyrics."""
+    search_url = "https://www.tab4u.com/resultsSimple"
+    song_normalized = _hebrew_only_text(song) or _normalize_lookup_text(song) or song
+    artist_normalized = _hebrew_only_text(artist) or _normalize_lookup_text(artist) or artist
+
+    queries = []
+    if song_normalized and artist_normalized:
+        queries.append(f"{song_normalized} {artist_normalized}")
+    if song_normalized:
+        queries.append(song_normalized)
+
+    scored: list[tuple[int, str]] = []
+    seen_urls: set[str] = set()
+
+    for query in queries:
+        if not query.strip():
+            continue
+        try:
+            resp = _http_get(
+                search_url,
+                params={"tab": "songs", "q": query},
+                timeout=_LYRICS_FETCH_TIMEOUT,
+            )
+        except (requests.RequestException, RuntimeError):
+            continue
+
+        soup = BeautifulSoup(resp.content, "html.parser")
+        for a in soup.select("a[href*='lyrics/songs/'], a[href*='tabs/songs/']"):
+            href = str(a.get("href", "")).strip()
+            if not href:
+                continue
+            full_url = urljoin("https://www.tab4u.com/", href)
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+
+            raw_title = a.get_text(" ", strip=True)
+            if not raw_title:
+                continue
+            cleaned_title = re.sub(r"\s+\d+(?:\.\d+)?\s*\([^)]*\)\s*$", "", raw_title).strip()
+            cleaned_title = cleaned_title.replace("/", " - ")
+            score = _normalized_song_match_score(cleaned_title, song_normalized, artist_normalized)
+            if "/lyrics/songs/" in full_url:
+                score += 5
+            if score >= 40:
+                scored.append((score, full_url))
+
+        if scored:
+            break
+
+    if not scored:
+        return {"source": "tab4u.com", "lyrics_text": "", "source_url": "", "success": False, "error": f"No lyrics found on tab4u.com for: {song} {artist}".strip()}
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    best_url = scored[0][1]
+    try:
+        payload = _fetch_tab4u_lyrics_from_url(best_url)
+        text = str(payload.get("lyrics", "")).strip()
+        if not text:
+            return {"source": "tab4u.com", "lyrics_text": "", "source_url": best_url, "success": False, "error": "Empty lyrics from tab4u.com"}
+        return {"source": "tab4u.com", "lyrics_text": text, "source_url": str(payload.get("source_url", best_url)), "success": True, "error": ""}
+    except (ValueError, RuntimeError, requests.RequestException) as exc:
+        return {"source": "tab4u.com", "lyrics_text": "", "source_url": best_url, "success": False, "error": str(exc)}
+
+
 # ----- DuckDuckGo-based lyrics URL discovery -----
 
 
-_DDG_PREFERRED_DOMAINS = ("shironet.mako.co.il", "shirrim.com")
+_DDG_PREFERRED_DOMAINS = ("shironet.mako.co.il", "nagnu.co.il", "tab4u.com", "shirrim.com")
 
 
-def _ddg_search_lyrics_url(song: str, artist: str, max_results: int = 16) -> list[dict[str, str]]:
+def _ddg_search_lyrics_url(
+    song: str,
+    artist: str = "",
+    max_results: int = 16,
+    *,
+    raw_query: str = "",
+) -> list[dict[str, str]]:
     """Use DuckDuckGo to find candidate lyrics pages.
 
-    Returns a list of {title, href, body} dicts. Never raises — returns []
-    on any error (missing package, rate limit, network failure) so callers
-    can fall back to direct URL construction.
+    Returns a list of {title, href, body} dicts with absolute http(s) URLs.
+    Never raises — returns [] on any error (missing package, rate limit,
+    network failure) so callers can fall back to direct site searches.
     """
-    base_query = " ".join(p for p in (str(song or "").strip(), str(artist or "").strip()) if p)
-    if not base_query:
-        return []
-
-    query = f'"{song}" "{artist}" מילים לשיר'
+    raw_q = str(raw_query or "").strip()
+    if raw_q:
+        queries = [raw_q]
+    else:
+        song_clean = str(song or "").strip()
+        artist_clean = str(artist or "").strip()
+        if not song_clean and not artist_clean:
+            return []
+        if song_clean and artist_clean:
+            queries = [
+                f'"{song_clean}" "{artist_clean}" מילים לשיר',
+                f"{song_clean} {artist_clean} מילים לשיר",
+            ]
+        else:
+            term = song_clean or artist_clean
+            queries = [
+                f'"{term}" מילים לשיר',
+                f"{term} מילים לשיר",
+            ]
 
     try:
         from ddgs import DDGS
@@ -2112,26 +2238,51 @@ def _ddg_search_lyrics_url(song: str, artist: str, max_results: int = 16) -> lis
         LOGGER.warning("ddgs package not installed; DDG discovery disabled")
         return []
 
-    try:
-        with DDGS() as ddgs:
-            raw_results = list(ddgs.text(query, max_results=max_results, region="il-il"))
-    except Exception as exc:
-        LOGGER.warning("DuckDuckGo search failed: %s", exc)
-        return []
-
     normalized: list[dict[str, str]] = []
-    for r in raw_results:
-        if not isinstance(r, dict):
-            continue
-        href = str(r.get("href") or r.get("url") or "").strip()
-        if not href:
-            continue
-        normalized.append({
-            "title": str(r.get("title", "")).strip(),
-            "href": href,
-            "body": str(r.get("body") or r.get("snippet") or "").strip(),
-        })
-    return normalized
+    seen_hrefs: set[str] = set()
+
+    def _collect_results(raw_results: Any) -> None:
+        for r in raw_results or []:
+            if not isinstance(r, dict):
+                continue
+            href = str(r.get("href") or r.get("url") or "").strip()
+            if not href or not href.startswith(("http://", "https://")) or href in seen_hrefs:
+                continue
+            seen_hrefs.add(href)
+            normalized.append({
+                "title": str(r.get("title", "")).strip(),
+                "href": href,
+                "body": str(r.get("body") or r.get("snippet") or "").strip(),
+            })
+
+    for query in queries:
+        for backend in ("yahoo", "yandex"):
+            try:
+                with DDGS() as ddgs:
+                    try:
+                        raw_results = list(
+                            ddgs.text(query, max_results=max_results, region="il-il", backend=backend)
+                        )
+                    except TypeError:
+                        raw_results = list(ddgs.text(query, max_results=max_results, region="il-il"))
+                        _collect_results(raw_results)
+                        break
+                    _collect_results(raw_results)
+            except Exception as exc:
+                LOGGER.debug("Search backend %s failed for %r: %s", backend, query, exc)
+
+        if not normalized:
+            try:
+                with DDGS() as ddgs:
+                    raw_results = list(ddgs.text(query, max_results=max_results, region="il-il"))
+                    _collect_results(raw_results)
+            except Exception as exc:
+                LOGGER.warning("DuckDuckGo search failed: %s", exc)
+
+        if normalized:
+            break
+
+    return normalized[:max_results]
 
 
 def _ddg_pick_url_for_site(site: str, results: list[dict[str, str]]) -> str | None:
@@ -2146,6 +2297,49 @@ def _ddg_pick_url_for_site(site: str, results: list[dict[str, str]]) -> str | No
         if site in r["href"]:
             return r["href"]
     return None
+
+
+def _ddg_pick_song_url_for_site(site: str, results: list[dict[str, str]]) -> str | None:
+    """Pick the best song-page DDG result for a given lyrics site."""
+    from urllib.parse import unquote
+
+    if not results:
+        return None
+    site_urls = [r["href"] for r in results if site in r["href"]]
+    if not site_urls:
+        return None
+
+    if site == "shironet.mako.co.il":
+        for href in site_urls:
+            if "prfid=" in href and "wrkid=" in href:
+                return href
+    elif site == "nagnu.co.il":
+        chords_fallback = None
+        for href in site_urls:
+            path_parts = [p for p in unquote(urlparse(href).path).split("/") if p]
+            if len(path_parts) >= 3 and path_parts[0] == "אומנים":
+                if path_parts[-1] == "אקורדים":
+                    chords_fallback = chords_fallback or href
+                else:
+                    return href
+        if chords_fallback:
+            return chords_fallback
+    elif site == "tab4u.com":
+        for href in site_urls:
+            if "/lyrics/songs/" in href:
+                return href
+        for href in site_urls:
+            if "/tabs/songs/" in href:
+                return href
+    elif site == "shirrim.com":
+        for href in site_urls:
+            if "/song-lyrics/" in href:
+                return href
+        for href in site_urls:
+            if "/song-chrods/" in href:
+                return href
+
+    return site_urls[0]
 
 
 def _append_lyrics_log(project_id: str, entry: dict, base_paths: EditorPaths) -> None:
@@ -3542,7 +3736,10 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
         extract_and_normalize_audio(audio_file_path, project_paths.audio_path, project_paths.config_path)
         
         # 2. Lyrics Fetch & Project Creation
-        details = _discover_project_details_from_audio_filename(original_audio_name)
+        details = _discover_project_details_from_audio_filename(
+            original_audio_name,
+            config_path=base_paths.config_path,
+        )
         lyrics_text = str(details.get("lyrics_text", "")).strip()
         lyrics_source_url = str(details.get("lyrics_source_url", "")).strip()
 
@@ -3712,7 +3909,11 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
         
         discovered_details: dict[str, str] = {}
         try:
-            discovered_details = _discover_project_details_from_youtube(youtube_url, original_name)
+            discovered_details = _discover_project_details_from_youtube(
+                youtube_url,
+                original_name,
+                config_path=base_paths.config_path,
+            )
         except Exception as exc:
             LOGGER.warning("YouTube metadata/lyrics discovery failed; continuing without automatic lyrics: %s", exc)
         
@@ -4415,105 +4616,165 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
 
         project_id = _active_project_key(base_paths) or "unknown"
 
-        # ----- One DuckDuckGo search covering all sites -----
-        ddg_results = _ddg_search_lyrics_url(song, artist, max_results=16)
-        ddg_log = {
-            "attempted": True,
-            "results_count": len(ddg_results),
-            "engine": "duckduckgo",
-        }
-        LOGGER.info(
-            "DDG search for '%s - %s' returned %d results",
-            song, artist, len(ddg_results),
-        )
+        def _run_fetch_for_pair(target_song: str, target_artist: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+            ddg_results = _ddg_search_lyrics_url(target_song, target_artist, max_results=16)
+            ddg_log = {
+                "attempted": True,
+                "results_count": len(ddg_results),
+                "engine": "duckduckgo",
+            }
+            LOGGER.info(
+                "DDG search for '%s - %s' returned %d results",
+                target_song, target_artist, len(ddg_results),
+            )
 
-        # Per-site fetchers. Each closure tries DDG URL first, falls back to direct.
-        def _shirrim_fetcher(url=None):
-            if url:
-                payload = _fetch_shirrim_lyrics(url)
-                lyrics_text = str(payload.get("lyrics", "")).strip()
-                # Validate fetched song matches expected song
-                page_title = str(payload.get("title", "")).strip()
-                if lyrics_text and page_title:
-                    match_score = _normalized_song_match_score(page_title, song, artist)
-                    if match_score <= 0:
+            def _shironet_fetcher(url=None):
+                if url and "prfid=" in url and "wrkid=" in url:
+                    try:
+                        payload = _fetch_shironet_lyrics_from_url(
+                            url, song=target_song, artist=target_artist, config_path=base_paths.config_path,
+                        )
                         return {
-                            "source": "shirrim.com",
-                            "lyrics_text": "",
+                            "source": "shironet.mako.co.il",
+                            "lyrics_text": str(payload.get("lyrics", "")).strip(),
                             "source_url": str(payload.get("source_url", "") or url).strip(),
+                            "success": True,
+                            "error": "",
+                            "extraction_method": payload.get("extraction_method", "selector"),
+                        }
+                    except Exception as exc:
+                        return {
+                            "source": "shironet.mako.co.il",
+                            "lyrics_text": "",
+                            "source_url": url,
                             "success": False,
-                            "error": "Song mismatch on shirrim page",
+                            "error": str(exc),
+                            "extraction_method": "selector",
+                        }
+                return _direct_search_shironet(target_song, target_artist)
+
+            def _nagnu_fetcher(url=None):
+                if url:
+                    try:
+                        payload = _fetch_nagnu_lyrics_from_url(
+                            url, song=target_song, artist=target_artist, config_path=base_paths.config_path,
+                        )
+                        text = str(payload.get("lyrics", "")).strip()
+                        return {
+                            "source": "nagnu.co.il",
+                            "lyrics_text": text,
+                            "source_url": str(payload.get("source_url", "") or url).strip(),
+                            "success": bool(text),
+                            "error": "" if text else "Empty lyrics from nagnu.co.il",
+                            "extraction_method": payload.get("extraction_method", "selector"),
+                        }
+                    except Exception as exc:
+                        return {
+                            "source": "nagnu.co.il",
+                            "lyrics_text": "",
+                            "source_url": url,
+                            "success": False,
+                            "error": str(exc),
+                            "extraction_method": "selector",
                         }
                 return {
-                    "source": "shirrim.com",
-                    "lyrics_text": lyrics_text,
-                    "source_url": str(payload.get("source_url", "") or url).strip(),
-                    "success": bool(lyrics_text),
-                    "error": "" if lyrics_text else "Empty lyrics from shirrim URL",
+                    "source": "nagnu.co.il",
+                    "lyrics_text": "",
+                    "source_url": "",
+                    "success": False,
+                    "error": f"No nagnu.co.il URL found for: {target_song} {target_artist}".strip(),
                 }
-            return _fetch_shirrim_lyrics_by_search(song, artist)
 
-        def _shironet_fetcher(url=None):
-            # Only use DDG URL if it contains prfid/wrkid (specific song page).
-            # DDG often returns the generic search page — fall through to direct search.
-            if url and "prfid=" in url and "wrkid=" in url:
-                try:
-                    payload = _fetch_shironet_lyrics_from_url(
-                        url, song=song, artist=artist, config_path=base_paths.config_path,
-                    )
+            def _tab4u_fetcher(url=None):
+                if url and ("/lyrics/songs/" in url or "/tabs/songs/" in url):
+                    try:
+                        payload = _fetch_tab4u_lyrics_from_url(
+                            url, song=target_song, artist=target_artist, config_path=base_paths.config_path,
+                        )
+                        text = str(payload.get("lyrics", "")).strip()
+                        return {
+                            "source": "tab4u.com",
+                            "lyrics_text": text,
+                            "source_url": str(payload.get("source_url", "") or url).strip(),
+                            "success": bool(text),
+                            "error": "" if text else "Empty lyrics from tab4u.com",
+                            "extraction_method": payload.get("extraction_method", "selector"),
+                        }
+                    except Exception as exc:
+                        return {
+                            "source": "tab4u.com",
+                            "lyrics_text": "",
+                            "source_url": url,
+                            "success": False,
+                            "error": str(exc),
+                            "extraction_method": "selector",
+                        }
+                return _direct_search_tab4u(target_song, target_artist)
+
+            def _shirrim_fetcher(url=None):
+                if url:
+                    payload = _fetch_shirrim_lyrics(url)
+                    lyrics_text = str(payload.get("lyrics", "")).strip()
+                    page_title = str(payload.get("title", "")).strip()
+                    if lyrics_text and page_title:
+                        match_score = _normalized_song_match_score(page_title, target_song, target_artist)
+                        if match_score <= 0:
+                            return {
+                                "source": "shirrim.com",
+                                "lyrics_text": "",
+                                "source_url": str(payload.get("source_url", "") or url).strip(),
+                                "success": False,
+                                "error": "Song mismatch on shirrim page",
+                            }
                     return {
-                        "source": "shironet.mako.co.il",
-                        "lyrics_text": str(payload.get("lyrics", "")).strip(),
+                        "source": "shirrim.com",
+                        "lyrics_text": lyrics_text,
                         "source_url": str(payload.get("source_url", "") or url).strip(),
-                        "success": True,
-                        "error": "",
-                        "extraction_method": payload.get("extraction_method", "selector"),
+                        "success": bool(lyrics_text),
+                        "error": "" if lyrics_text else "Empty lyrics from shirrim URL",
                     }
+                return _fetch_shirrim_lyrics_by_search(target_song, target_artist)
+
+            sources = [
+                ("shironet.mako.co.il", _shironet_fetcher),
+                ("nagnu.co.il", _nagnu_fetcher),
+                ("tab4u.com", _tab4u_fetcher),
+                ("shirrim.com", _shirrim_fetcher),
+            ]
+
+            pair_results = []
+            for source_name, fetcher in sources:
+                ddg_url = _ddg_pick_song_url_for_site(source_name, ddg_results)
+                try:
+                    result = fetcher(url=ddg_url) if ddg_url else fetcher()
                 except Exception as exc:
-                    return {
-                        "source": "shironet.mako.co.il",
-                        "lyrics_text": "",
-                        "source_url": url,
-                        "success": False,
-                        "error": str(exc),
-                        "extraction_method": "selector",
+                    result = {
+                        "source": source_name, "lyrics_text": "", "source_url": ddg_url or "",
+                        "success": False, "error": str(exc),
                     }
-            return _direct_search_shironet(song, artist)
 
-        sources = [
-            ("shironet.mako.co.il", _shironet_fetcher),
-            ("shirrim.com", _shirrim_fetcher),
-        ]
+                if not isinstance(result, dict):
+                    result = {"source": source_name, "success": False, "error": "Invalid result type"}
+                result.setdefault("source", source_name)
+                result.setdefault("success", False)
+                result.setdefault("error", "")
+                result.setdefault("lyrics_text", "")
+                result.setdefault("source_url", "")
+                result.setdefault("extraction_method", "selector")
+                result["discovery_method"] = "ddg" if ddg_url else "direct"
+                result["ddg_url"] = ddg_url or ""
+                pair_results.append(result)
+            return pair_results, ddg_log
 
-        results = []
-        for source_name, fetcher in sources:
-            # ----- Step 1: Try DDG-discovered URL for THIS site -----
-            ddg_url = _ddg_pick_url_for_site(source_name, ddg_results)
+        results, ddg_log = _run_fetch_for_pair(song, artist)
+        if not any(r.get("success") for r in results) and artist and artist != song:
+            swapped_results, swapped_ddg_log = _run_fetch_for_pair(artist, song)
+            if any(r.get("success") for r in swapped_results):
+                results, ddg_log = swapped_results, swapped_ddg_log
+                song, artist = artist, song
 
-            # ----- Step 2: Fetch (DDG URL or fall back to direct) -----
-            try:
-                if ddg_url:
-                    result = fetcher(url=ddg_url)
-                else:
-                    result = fetcher()
-            except Exception as exc:
-                result = {
-                    "source": source_name, "lyrics_text": "", "source_url": ddg_url or "",
-                    "success": False, "error": str(exc),
-                }
-
-            if not isinstance(result, dict):
-                result = {"source": source_name, "success": False, "error": "Invalid result type"}
-            result.setdefault("source", source_name)
-            result.setdefault("success", False)
-            result.setdefault("error", "")
-            result.setdefault("lyrics_text", "")
-            result.setdefault("source_url", "")
-            result.setdefault("extraction_method", "selector")
-            result["discovery_method"] = "ddg" if ddg_url else "direct"
-            result["ddg_url"] = ddg_url or ""
-            results.append(result)
-            _append_lyrics_log(project_id, result, base_paths)
+        for result in results:
+            _append_lyrics_log(project_id, dict(result), base_paths)
 
         fallback_artist = artist or song
         fallback_q = requests.utils.quote(f"{song} {fallback_artist}".strip())
@@ -4819,10 +5080,7 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
         query = str(payload.get("query", "")).strip()
         if not query:
             return _json_response({"error": "query is required"}, status=400)
-        parsed_song, parsed_artist = _parse_song_artist(query)
-        q = parsed_song or query
-        a = parsed_artist or ""
-        results = _ddg_search_lyrics_url(q, a)
+        results = _ddg_search_lyrics_url("", "", raw_query=query)
         annotated = []
         for r in results:
             domain = ""
@@ -4858,7 +5116,33 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
                     "source_url": p.get("source_url", url), "success": bool(p.get("lyrics")),
                     "error": "", "extraction_method": p.get("extraction_method", "selector"),
                 })
+            elif hostname_clean in ("nagnu.co.il",):
+                p = _fetch_nagnu_lyrics_from_url(url, song=song, artist=artist, config_path=base_paths.config_path)
+                return _json_response({
+                    "lyrics_text": p.get("lyrics", ""), "source": "nagnu.co.il",
+                    "source_url": p.get("source_url", url), "success": bool(p.get("lyrics")),
+                    "error": "", "extraction_method": p.get("extraction_method", "selector"),
+                })
+            elif hostname_clean in ("tab4u.com",):
+                p = _fetch_tab4u_lyrics_from_url(url, song=song, artist=artist, config_path=base_paths.config_path)
+                return _json_response({
+                    "lyrics_text": p.get("lyrics", ""), "source": "tab4u.com",
+                    "source_url": p.get("source_url", url), "success": bool(p.get("lyrics")),
+                    "error": "", "extraction_method": p.get("extraction_method", "selector"),
+                })
             else:
+                if not url.startswith(("http://", "https://")):
+                    return _json_response({"error": f"Invalid URL: {url}"}, status=400)
+                resp = _http_get(url, timeout=_LYRICS_FETCH_TIMEOUT, allow_browser_tls_fallback=True)
+                soup = BeautifulSoup(resp.content, "html.parser")
+                page_text = _page_visible_text(soup)
+                llm_text = _llm_extract_or_empty(page_text, song, artist, base_paths.config_path)
+                if llm_text:
+                    return _json_response({
+                        "lyrics_text": llm_text, "source": hostname_clean or "web",
+                        "source_url": url, "success": True,
+                        "error": "", "extraction_method": "llm",
+                    })
                 return _json_response({"error": f"Unsupported domain: {hostname}"}, status=400)
         except (ValueError, RuntimeError, requests.RequestException) as exc:
             return _json_response({"error": str(exc)}, status=400)
@@ -4875,6 +5159,8 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
         hostname_clean = hostname.lower().replace("www.", "")
         fetchers = {
             "shironet.mako.co.il": _fetch_shironet_lyrics_from_url,
+            "nagnu.co.il": _fetch_nagnu_lyrics_from_url,
+            "tab4u.com": _fetch_tab4u_lyrics_from_url,
             "shirrim.com": _fetch_shirrim_lyrics,
         }
         fetcher = fetchers.get(hostname_clean)
@@ -4888,11 +5174,10 @@ def create_app(config_path: str | Path = "config.yaml") -> Flask:
             except Exception:
                 pass
         try:
-            resp = requests.get(url, headers=_LYRICS_HEADERS, timeout=_LYRICS_FETCH_TIMEOUT)
-            resp.raise_for_status()
-        except requests.RequestException as exc:
+            resp = _http_get(url, timeout=_LYRICS_FETCH_TIMEOUT, allow_browser_tls_fallback=True)
+        except (requests.RequestException, RuntimeError) as exc:
             return _json_response({"error": str(exc)}, status=400)
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(resp.content, "html.parser")
         page_text = _page_visible_text(soup)
         if not page_text.strip():
             return _json_response({"error": "Could not extract any text from the page"}, status=400)

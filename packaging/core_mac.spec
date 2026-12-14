@@ -49,8 +49,11 @@ hiddenimports = [
     "modules.transcriber",
     "modules.aligner",
     "demucs.separate",
+    "demucs.api",
     "faster_whisper",
     "whisperx",
+    "ddgs",
+    "primp",
     "webview",
     "webview.platforms.cocoa",
     "objc",
@@ -59,7 +62,7 @@ hiddenimports = [
     "WebKit",
 ]
 
-for package_name in ("demucs", "faster_whisper", "whisper", "whisperx", "pywebview"):
+for package_name in ("demucs", "faster_whisper", "whisper", "whisperx", "pywebview", "ddgs", "primp"):
     try:
         pkg_datas, pkg_binaries, pkg_hiddenimports = collect_all(package_name)
     except Exception:

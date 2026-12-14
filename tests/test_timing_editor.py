@@ -9,6 +9,7 @@ from unittest.mock import ANY, patch
 
 from timing_editor import (
     _build_manual_subtitles,
+    _ddg_pick_song_url_for_site,
     _ddg_pick_url_for_site,
     _ddg_search_lyrics_url,
     _default_pipeline_job,
@@ -17,8 +18,12 @@ from timing_editor import (
     _download_youtube_audio,
     _editor_paths,
     _discover_project_details_from_youtube,
+    _fetch_nagnu_lyrics_from_url,
+    _fetch_tab4u_lyrics_from_url,
     _fetch_youtube_metadata,
     _fetch_shirrim_lyrics,
+    _infer_song_and_artist,
+    _parse_song_artist,
     _project_paths,
     _resolve_manual_word_windows,
     _youtube_runtime_options,
@@ -1859,7 +1864,13 @@ def test_timing_editor_youtube_project_name_uses_title_only_and_strips_suffixes(
             "channel": "Channel Name",
             "artist": "Channel Name",
         },
-    ), patch("timing_editor._direct_search_shironet", return_value={"success": False, "lyrics_text": "", "source_url": ""}), patch("timing_editor._search_shirrim_results", return_value=[]):
+    ), patch("timing_editor._ddg_search_lyrics_url", return_value=[]), patch(
+        "timing_editor._direct_search_shironet",
+        return_value={"success": False, "lyrics_text": "", "source_url": ""},
+    ), patch(
+        "timing_editor._direct_search_tab4u",
+        return_value={"success": False, "lyrics_text": "", "source_url": ""},
+    ), patch("timing_editor._search_shirrim_results", return_value=[]):
         details = _discover_project_details_from_youtube(
             "https://youtube.com/watch?v=titleonly",
             "fallback-name.mp3",
@@ -1878,7 +1889,13 @@ def test_timing_editor_youtube_project_name_falls_back_to_filename_when_title_mi
             "channel": "Channel Name",
             "artist": "Channel Name",
         },
-    ), patch("timing_editor._direct_search_shironet", return_value={"success": False, "lyrics_text": "", "source_url": ""}), patch("timing_editor._search_shirrim_results", return_value=[]):
+    ), patch("timing_editor._ddg_search_lyrics_url", return_value=[]), patch(
+        "timing_editor._direct_search_shironet",
+        return_value={"success": False, "lyrics_text": "", "source_url": ""},
+    ), patch(
+        "timing_editor._direct_search_tab4u",
+        return_value={"success": False, "lyrics_text": "", "source_url": ""},
+    ), patch("timing_editor._search_shirrim_results", return_value=[]):
         details = _discover_project_details_from_youtube(
             "https://youtube.com/watch?v=titlemissing",
             "Fallback Song [abc123].mp3",
@@ -1897,8 +1914,11 @@ def test_timing_editor_youtube_lyrics_search_does_not_fallback_to_wrong_song() -
             "channel": "Official Channel",
             "artist": "אהוד בנאי",
         },
-    ), patch(
+    ), patch("timing_editor._ddg_search_lyrics_url", return_value=[]), patch(
         "timing_editor._direct_search_shironet",
+        return_value={"success": False, "lyrics_text": "", "source_url": ""},
+    ), patch(
+        "timing_editor._direct_search_tab4u",
         return_value={"success": False, "lyrics_text": "", "source_url": ""},
     ), patch(
         "timing_editor._search_shirrim_results",
@@ -2028,3 +2048,190 @@ def test_ddg_search_lyrics_url_handles_empty_input() -> None:
     """When song and artist are both empty, returns [] without calling ddgs."""
     assert _ddg_search_lyrics_url("", "") == []
     assert _ddg_search_lyrics_url("  ", "") == []
+
+
+def test_infer_song_and_artist_preserves_artist_over_channel_uploader() -> None:
+    meta = {
+        "title": "חוה אלברשטיין - לונדון | קליפ",
+        "track": "",
+        "artist": "",
+        "uploader": "מוזיקה ישראלית",
+        "channel": "מוזיקה ישראלית",
+    }
+    song, artist, _ = _infer_song_and_artist(meta, "חוה אלברשטיין - לונדון ｜ קליפ [YeivQK9nuW4].mp3")
+    assert song == "לונדון"
+    assert artist == "חוה אלברשטיין"
+
+
+def test_parse_song_artist_handles_artist_dash_song_project_names() -> None:
+    assert _parse_song_artist("חוה אלברשטיין - לונדון") == ("לונדון", "חוה אלברשטיין")
+    assert _parse_song_artist("לונדון") == ("לונדון", "")
+
+
+def test_discover_youtube_ddg_shironet_does_not_raise_name_error_and_returns_lyrics() -> None:
+    shironet_url = "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902"
+    with patch(
+        "timing_editor._fetch_youtube_metadata",
+        return_value={
+            "title": "חוה אלברשטיין - לונדון | קליפ",
+            "track": "",
+            "artist": "",
+            "uploader": "מוזיקה ישראלית",
+            "channel": "מוזיקה ישראלית",
+        },
+    ), patch(
+        "timing_editor._ddg_search_lyrics_url",
+        return_value=[{"title": "מילים לשיר לונדון", "href": shironet_url, "body": ""}],
+    ), patch(
+        "timing_editor._fetch_shironet_lyrics_from_url",
+        return_value={"lyrics": "שלום\nאני נוסעת", "source_url": shironet_url, "extraction_method": "selector"},
+    ):
+        details = _discover_project_details_from_youtube("https://youtube.com/watch?v=YeivQK9nuW4", "fallback.mp3")
+
+    assert details["youtube_project_name"] == "חוה אלברשטיין - לונדון"
+    assert details["lyrics_text"] == "שלום\nאני נוסעת"
+    assert details["lyrics_source_url"] == shironet_url
+
+
+def test_ddg_search_filters_relative_redirect_urls_and_supports_raw_query() -> None:
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query, max_results=16, region="il-il", backend="auto"):
+            return [
+                {"title": "relative proxy", "href": "/go/v1/abc123", "body": ""},
+                {"title": "real shironet", "href": "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902", "body": ""},
+            ]
+
+    import sys
+    fake_mod = type(sys)("ddgs")
+    fake_mod.DDGS = FakeDDGS
+    with patch.dict(sys.modules, {"ddgs": fake_mod}):
+        results = _ddg_search_lyrics_url("", "", raw_query='"חוה אלברשטיין" "לונדון" מילים לשיר')
+
+    assert len(results) == 1
+    assert results[0]["href"].startswith("https://shironet.mako.co.il/")
+
+
+def test_ddg_pick_song_url_for_site_prefers_song_pages() -> None:
+    results = [
+        {"title": "artist", "href": "https://www.nagnu.co.il/אומנים/חוה_אלברשטיין", "body": ""},
+        {"title": "chords", "href": "https://www.nagnu.co.il/אומנים/חוה_אלברשטיין/לונדון/אקורדים", "body": ""},
+        {"title": "lyrics", "href": "https://www.nagnu.co.il/אומנים/חוה_אלברשטיין/לונדון", "body": ""},
+        {"title": "shironet artist", "href": "https://shironet.mako.co.il/artist?lang=1&prfid=383", "body": ""},
+        {"title": "shironet song", "href": "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902", "body": ""},
+        {"title": "tab4u tabs", "href": "https://www.tab4u.com/tabs/songs/66730.html", "body": ""},
+        {"title": "tab4u lyrics", "href": "https://www.tab4u.com/lyrics/songs/66730.html", "body": ""},
+    ]
+    assert _ddg_pick_song_url_for_site("nagnu.co.il", results) == "https://www.nagnu.co.il/אומנים/חוה_אלברשטיין/לונדון"
+    assert _ddg_pick_song_url_for_site("shironet.mako.co.il", results) == "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902"
+    assert _ddg_pick_song_url_for_site("tab4u.com", results) == "https://www.tab4u.com/lyrics/songs/66730.html"
+
+
+def test_fetch_tab4u_and_nagnu_extract_clean_hebrew_lyrics() -> None:
+    tab4u_html = """
+    <html><body>
+      <h1>מילים לשיר הדייגים</h1>
+      <table>
+        <tr><td class="song">Em9: 024000</td></tr>
+        <tr><td class="song">פתיחה ובסוף כל שורה: x8</td></tr>
+        <tr><td class="song">הדייגים&nbsp;&nbsp;&nbsp;יצאו&nbsp;לים</td></tr>
+        <tr><td class="song">ואל תשאל אותי מה להם שם</td></tr>
+        <tr><td class="song">Am D</td></tr>
+        <tr><td class="song">מעבר:</td></tr>
+        <tr><td class="song">ואת נערתי לקחו איתם</td></tr>
+      </table>
+    </body></html>
+    """.encode("utf-8")
+
+    nagnu_html = """
+    <html><body>
+      <h1>לונדון</h1>
+      <article>
+        <section class="whitespace-pre-wrap">שלום
+אני נוסעת
+אני לא רוצה
+שתלוו אותי הלאה
+לא שיש לי אשליות בקשר ללונדון</section>
+      </article>
+    </body></html>
+    """.encode("utf-8")
+
+    class _Resp:
+        def __init__(self, content: bytes) -> None:
+            self.status_code = 200
+            self.content = content
+            self.text = content.decode("utf-8")
+
+        def raise_for_status(self) -> None:
+            return None
+
+    with patch("timing_editor._http_get", return_value=_Resp(tab4u_html)):
+        tab4u_res = _fetch_tab4u_lyrics_from_url("https://www.tab4u.com/lyrics/songs/4227.html")
+    assert tab4u_res["lyrics"].splitlines() == [
+        "הדייגים יצאו לים",
+        "ואל תשאל אותי מה להם שם",
+        "ואת נערתי לקחו איתם",
+    ]
+
+    with patch("timing_editor._http_get", side_effect=[_Resp(nagnu_html)]):
+        nagnu_res = _fetch_nagnu_lyrics_from_url("https://www.nagnu.co.il/אומנים/חוה_אלברשטיין/לונדון/אקורדים")
+    assert nagnu_res["source_url"] == "https://www.nagnu.co.il/אומנים/חוה_אלברשטיין/לונדון"
+    assert "שלום\nאני נוסעת" in nagnu_res["lyrics"]
+
+
+def test_api_fetch_lyrics_and_search_ddg_and_fetch_url(tmp_path: Path) -> None:
+    temp_dir = tmp_path / "temp"
+    output_dir = tmp_path / "output"
+    logs_dir = tmp_path / "logs"
+    for d in (temp_dir, output_dir, logs_dir):
+        d.mkdir()
+    _ensure_test_subdirs(temp_dir)
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, temp_dir, output_dir, logs_dir)
+
+    app = create_app(config_path)
+    app.testing = True
+    client = app.test_client()
+
+    with patch("timing_editor._ddg_search_lyrics_url", return_value=[]) as mock_ddg:
+        r_ddg = client.post("/api/lyrics/search_ddg", json={"query": '"חוה אלברשטיין" "לונדון" מילים לשיר'})
+    assert r_ddg.status_code == 200
+    mock_ddg.assert_called_once_with("", "", raw_query='"חוה אלברשטיין" "לונדון" מילים לשיר')
+
+    with patch(
+        "timing_editor._ddg_search_lyrics_url",
+        return_value=[
+            {"title": "shironet", "href": "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902", "body": ""},
+        ],
+    ), patch(
+        "timing_editor._fetch_shironet_lyrics_from_url",
+        return_value={"lyrics": "שלום\nאני נוסעת\nלא שיש לי אשליות", "source_url": "https://shironet.mako.co.il/artist?type=lyrics&lang=1&prfid=383&wrkid=1902", "extraction_method": "selector"},
+    ), patch(
+        "timing_editor._direct_search_tab4u",
+        return_value={"source": "tab4u.com", "lyrics_text": "", "source_url": "", "success": False, "error": "none"},
+    ), patch(
+        "timing_editor._fetch_shirrim_lyrics_by_search",
+        return_value={"source": "shirrim.com", "lyrics_text": "", "source_url": "", "success": False, "error": "none"},
+    ):
+        r_fetch = client.post("/api/fetch_lyrics", json={"project_name": "חוה אלברשטיין - לונדון"})
+
+    assert r_fetch.status_code == 200
+    payload = r_fetch.get_json()
+    assert payload["parsed"] == {"song": "לונדון", "artist": "חוה אלברשטיין"}
+    shironet_entry = next(item for item in payload["results"] if item["source"] == "shironet.mako.co.il")
+    assert shironet_entry["success"] is True
+    assert "אני נוסעת" in shironet_entry["lyrics_text"]
+
+    with patch(
+        "timing_editor._fetch_tab4u_lyrics_from_url",
+        return_value={"lyrics": "שורה אחת\nשורה שניה", "source_url": "https://www.tab4u.com/lyrics/songs/1.html", "extraction_method": "selector"},
+    ):
+        r_url = client.post("/api/lyrics/fetch_url", json={"url": "https://www.tab4u.com/lyrics/songs/1.html"})
+    assert r_url.status_code == 200
+    assert r_url.get_json()["success"] is True
+    assert r_url.get_json()["source"] == "tab4u.com"

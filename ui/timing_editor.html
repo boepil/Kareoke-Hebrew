@@ -2244,6 +2244,7 @@
       pipelineAiSoundJobId: "",
       pipelineAwaitingProjectLoad: false,
       pipelineLoadingProject: false,
+      pipelineEarlyLoadedJobId: "",
       exportLocalStartMs: null,
       outputVideoPath: null,
       outputVideoAvailable: false,
@@ -3495,7 +3496,16 @@
     async function stopPipelineAndLoadProject() {
       state.pipelineAwaitingProjectLoad = false;
       stopPipelinePolling();
-      await loadProject({ bustCache: true });
+      const alreadyLoadedEarly = Boolean(
+        state.pipelineEarlyLoadedJobId
+        && state.pipelineActiveJobId
+        && state.pipelineEarlyLoadedJobId === state.pipelineActiveJobId
+      );
+      if (alreadyLoadedEarly && state.hasUnsavedChanges) {
+        setupStemPlaybackSources();
+      } else {
+        await loadProject({ bustCache: true });
+      }
       // Retry stem source setup — stems might not be ready immediately after
       // pipeline completes (race between state artifact write and audio reload).
       let stemRetries = 0;
@@ -3522,7 +3532,21 @@
       state.pipelinePoller = setInterval(async () => {
         try {
           const payload = await syncPipelineStatus();
+          const jobId = String(payload?.job_id || "");
+          const stages = Array.isArray(payload?.stages) ? payload.stages : [];
+          const lyricsStage = stages.find((s) => s && s.key === "lyrics_fetch");
+          const hasRealProject = Boolean(payload?.project_id && payload.project_id !== "pending");
           if (payload.status === "running") {
+            if (
+              state.pipelineMode === "import"
+              && state.pipelineAwaitingProjectLoad
+              && hasRealProject
+              && lyricsStage?.status === "done"
+              && state.pipelineEarlyLoadedJobId !== jobId
+            ) {
+              state.pipelineEarlyLoadedJobId = jobId;
+              await loadProject({ bustCache: true });
+            }
             return;
           }
           stopPipelinePolling();
@@ -3540,6 +3564,16 @@
             return;
           }
           state.pipelineAwaitingProjectLoad = false;
+          if (
+            (payload.status === "error" || payload.status === "cancelled")
+            && state.pipelineMode === "import"
+            && hasRealProject
+            && lyricsStage?.status === "done"
+            && state.pipelineEarlyLoadedJobId !== jobId
+          ) {
+            state.pipelineEarlyLoadedJobId = jobId;
+            await loadProject({ bustCache: true });
+          }
           if (payload.status === "error") {
             updateStatusChip(ui.projectStatus, payload.error || "Pipeline failed.", "warn");
           }
@@ -5155,6 +5189,7 @@
         const responsePayload = await fetchJson("/api/import/audio-auto", { method: "POST", body: form });
         state.pipelineMode = "import";
         state.pipelineActiveJobId = String(responsePayload?.job_id || "");
+        state.pipelineEarlyLoadedJobId = "";
         handlePipelineCompletionSounds(responsePayload);
         
         // Clear the file input immediately after successful upload
@@ -5235,6 +5270,7 @@
         });
         state.pipelineMode = "import";
         state.pipelineActiveJobId = String(responsePayload?.job_id || "");
+        state.pipelineEarlyLoadedJobId = "";
         handlePipelineCompletionSounds(responsePayload);
         ui.youtubeUrl.value = "";
         
@@ -6064,6 +6100,7 @@
           const idx = state.fetchResultIndex;
           if (idx >= 0 && state.fetchResults && state.fetchResults[idx] && state.fetchResults[idx].success) {
             applyLyricsTextLocally(state.fetchResults[idx].lyrics_text);
+            updateLyricsSourceLink(state.fetchResults[idx].source_url || "");
             ui.lyricsPreview.hidden = true;
             updateStatusChip(ui.projectStatus, `Lyrics applied from ${state.fetchResults[idx].source}`, "ok");
           }
@@ -6213,8 +6250,8 @@
           }
           const title = (ui.projectTitle?.value || ui.projectName?.value || "").trim();
           const parts = title.split(" - ");
-          const song = parts.length >= 2 ? parts[0] : title;
-          const artist = parts.length >= 2 ? parts[1] : "";
+          const artist = parts.length >= 2 ? parts[0] : "";
+          const song = parts.length >= 2 ? parts[1] : title;
           ui.manualLlmBtn.disabled = true;
           ui.manualLlmBtn.textContent = "מחלץ עם LLM...";
           try {

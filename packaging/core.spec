@@ -21,6 +21,14 @@ datas = [
     (str(PROJECT_ROOT / "commision.mp3"), "."),
 ]
 binaries = [(str(ffmpeg_path), ".")]
+deno_path = os.environ.get("KARAOKE_DENO_PATH", "").strip() or shutil.which("deno")
+if not deno_path:
+    runtime_denos = sorted((PROJECT_ROOT / "build" / "karaoke-runtime").glob("deno-*/deno.exe"))
+    if runtime_denos:
+        deno_path = str(runtime_denos[-1])
+if deno_path and Path(deno_path).is_file():
+    binaries.append((str(deno_path), "."))
+
 hiddenimports = [
     "modules.audio_extractor",
     "modules.editor_project",
@@ -31,11 +39,14 @@ hiddenimports = [
     "modules.transcriber",
     "modules.aligner",
     "demucs.separate",
+    "demucs.api",
     "faster_whisper",
     "whisperx",
+    "ddgs",
+    "primp",
 ]
 
-for package_name in ("demucs", "faster_whisper", "whisper", "whisperx"):
+for package_name in ("demucs", "faster_whisper", "whisper", "whisperx", "ddgs", "primp"):
     try:
         package_datas, package_binaries, package_hiddenimports = collect_all(package_name)
     except Exception:
